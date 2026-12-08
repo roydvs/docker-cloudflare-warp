@@ -1,10 +1,15 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # Configuration variables
 MODE="${WARP_MODE:-proxy}"
 PROXY_PORT="${WARP_PROXY_PORT:-40000}"
 PROTOCOL="${WARP_PROTOCOL:-masque}"
+WARP_LICENSE="${WARP_LICENSE:-}"
+WARP_ORG="${WARP_ORG:-}"
+WARP_CLIENT_ID="${WARP_CLIENT_ID:-}"
+WARP_CLIENT_SECRET="${WARP_CLIENT_SECRET:-}"
+EXCLUDE_PRIVATE_RANGES="${WARP_EXCLUDE_PRIVATE_RANGES:-auto}"
 
 # Constants for retry logic
 MAX_RETRIES_WARP=30
@@ -15,10 +20,12 @@ CURL_TIMEOUT=2
 
 WARP_PID=""
 PROXY_PID=""
-DBUS_PID=""
-WARP_PORT=56789
+WARP_PORT="${WARP_INTERNAL_PORT:-56789}"
 CONF_DIR="/var/lib/cloudflare-warp"
 MDM_FILE="${CONF_DIR}/mdm.xml"
+REG_FILE="${CONF_DIR}/reg.json"
+AUTH_MODE_FILE="${CONF_DIR}/.auth_mode"
+LICENSE_MARKER="${CONF_DIR}/.applied_license"
 WARP_LOG_FILE="/var/log/warp.log"
 PROXY_LOG_FILE="/var/log/proxy.log"
 
@@ -31,10 +38,10 @@ warp_cli() {
 }
 
 check_required_commands() {
-    local required_cmds=("warp-cli" "warp-svc" "dbus-daemon" "socat" "curl")
-    for cmd in "${required_cmds[@]}"; do
+    local cmd
+    for cmd in warp-cli warp-svc socat curl ps; do
         if ! command_exists "$cmd"; then
-            echo "Error: Required command '$cmd' not found."
+            echo "Error: Required command '$cmd' not found." >&2
             exit 1
         fi
     done
@@ -42,106 +49,123 @@ check_required_commands() {
 
 validate_inputs() {
     if [[ ! "$MODE" =~ ^(proxy|warp)$ ]]; then
-        echo "Error: Invalid MODE '$MODE'. Must be 'proxy' or 'warp'."
+        echo "Error: Invalid WARP_MODE '$MODE'. Must be 'proxy' or 'warp'." >&2
         exit 1
     fi
 
     if [[ ! "$PROTOCOL" =~ ^(masque|wireguard)$ ]]; then
-        echo "Error: Invalid PROTOCOL '$PROTOCOL'. Must be 'masque' or 'wireguard'."
+        echo "Error: Invalid WARP_PROTOCOL '$PROTOCOL'. Must be 'masque' or 'wireguard'." >&2
         exit 1
     fi
 
-    if ! [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] ; then
-        echo "Error: PROXY_PORT must be numeric."
+    if ! [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] || [ "$PROXY_PORT" -lt 1 ] || [ "$PROXY_PORT" -gt 65535 ]; then
+        echo "Error: WARP_PROXY_PORT must be between 1 and 65535." >&2
+        exit 1
+    fi
+
+    if ! [[ "$WARP_PORT" =~ ^[0-9]+$ ]] || [ "$WARP_PORT" -lt 1 ] || [ "$WARP_PORT" -gt 65535 ]; then
+        echo "Error: WARP_INTERNAL_PORT must be between 1 and 65535." >&2
+        exit 1
+    fi
+
+    if [ "$MODE" = "proxy" ] && [ "$PROXY_PORT" -eq "$WARP_PORT" ]; then
+        echo "Error: WARP_PROXY_PORT and WARP_INTERNAL_PORT cannot be the same ($PROXY_PORT)." >&2
+        exit 1
+    fi
+
+    if [[ ! "$EXCLUDE_PRIVATE_RANGES" =~ ^(auto|true|false)$ ]]; then
+        echo "Error: Invalid WARP_EXCLUDE_PRIVATE_RANGES '$EXCLUDE_PRIVATE_RANGES'. Must be 'auto', 'true', or 'false'." >&2
         exit 1
     fi
 }
 
 cleanup() {
-    trap - EXIT INT TERM
+    echo "Cleaning up background processes..."
+    warp_cli disconnect >/dev/null 2>&1 || true
 
-    echo "Caught exit signal, cleaning up..."
-    echo "Disconnecting WARP..."
-    warp_cli disconnect 2>/dev/null || true
+    if [ -n "$PROXY_PID" ]; then
+        kill -TERM "$PROXY_PID" 2>/dev/null || true
+        wait "$PROXY_PID" 2>/dev/null || true
+    fi
 
-    [ -n "$PROXY_PID" ] && kill -TERM "$PROXY_PID" 2>/dev/null || true
-    [ -n "$WARP_PID" ] && kill -TERM "$WARP_PID" 2>/dev/null || true
-    [ -n "$WARP_PID" ] && wait "$WARP_PID" 2>/dev/null || true
+    if [ -n "$WARP_PID" ]; then
+        kill -TERM "$WARP_PID" 2>/dev/null || true
+        wait "$WARP_PID" 2>/dev/null || true
+    fi
 
-    [ -n "$DBUS_PID" ] && kill -TERM "$DBUS_PID" 2>/dev/null || true
     echo "Cleanup complete."
 }
 
-trap cleanup EXIT INT TERM
+on_signal() {
+    trap - EXIT INT TERM
+    echo "Caught termination signal, shutting down..."
+    cleanup
+    exit 0
+}
+
+on_exit() {
+    local exit_code=$?
+    trap - EXIT INT TERM
+    if [ "$exit_code" -ne 0 ]; then
+        echo "Exiting with error code ${exit_code}..." >&2
+    fi
+    cleanup
+    exit "$exit_code"
+}
+
+trap on_exit EXIT
+trap on_signal INT TERM
 
 print_diag_info() {
     echo ""
     echo "--- Process status ---"
-    ps aux || true
+    ps || true
 
     echo ""
-    echo "--- File List in /run/cloudflare-warp, /run/dbus ---"
-    echo ""
+    echo "--- /run/cloudflare-warp ---"
     ls -la /run/cloudflare-warp/ 2>/dev/null || echo "/run/cloudflare-warp empty or missing"
-    ls -la /run/dbus/ 2>/dev/null || echo "/run/dbus empty or missing"
 
     echo ""
     echo "--- warp-svc Status ---"
-    echo ""
     warp_cli status 2>&1 || true
 
     if [ -f "${WARP_LOG_FILE}" ]; then
         echo ""
-        echo "--- warp.log ---"
-        echo ""
-        tail -20 "${WARP_LOG_FILE}" || true
+        echo "--- warp.log (tail 30) ---"
+        tail -30 "${WARP_LOG_FILE}" || true
     fi
 
     if [ -f "${PROXY_LOG_FILE}" ]; then
         echo ""
-        echo "--- proxy.log ---"
-        echo ""
-        tail -20 "${PROXY_LOG_FILE}" || true
+        echo "--- proxy.log (tail 30) ---"
+        tail -30 "${PROXY_LOG_FILE}" || true
     fi
-}
-
-run_dbus() {
-    echo "Starting dbus..."
-    mkdir -p /run/dbus /var/run/dbus
-    rm -f /var/run/dbus/pid /run/dbus/system_bus_socket /var/run/dbus/system_bus_socket || true
-    dbus-daemon --system --nofork &
-    DBUS_PID=$!
 }
 
 start_warp() {
     echo "Starting warp-svc..."
+    mkdir -p /var/log /run/cloudflare-warp
     warp-svc > "${WARP_LOG_FILE}" 2>&1 &
     WARP_PID=$!
 
     echo "Waiting for warp-svc to become ready..."
-    local COUNT=0
-    while ! warp_cli status > /dev/null 2>&1; do
-        if ! kill -0 $WARP_PID 2>/dev/null; then
-            echo "Error: warp-svc process died during startup."
+    local count=0
+    while ! warp_cli status >/dev/null 2>&1; do
+        if ! kill -0 "$WARP_PID" 2>/dev/null; then
+            echo "Error: warp-svc process died during startup." >&2
             print_diag_info
             exit 1
         fi
 
-        sleep $RETRY_SLEEP_WARP
-        COUNT=$((COUNT+1))
+        sleep "$RETRY_SLEEP_WARP"
+        count=$((count + 1))
 
-        if [ $((COUNT % 3)) -eq 0 ]; then
-            echo "Attempt $COUNT/$MAX_RETRIES_WARP: Still waiting for warp-svc..."
-            if [ $((COUNT % 9)) -eq 0 ]; then
-                echo ""
-                echo "--- warp-svc Status ---"
-                echo ""
-                warp_cli status 2>&1 || true
-            fi
+        if [ $((count % 3)) -eq 0 ]; then
+            echo "Attempt $count/$MAX_RETRIES_WARP: Still waiting for warp-svc..."
         fi
 
-        if [ ${COUNT} -ge ${MAX_RETRIES_WARP} ]; then
-            echo "Error: warp-svc failed to start within $((MAX_RETRIES_WARP * RETRY_SLEEP_WARP)) seconds."
+        if [ "$count" -ge "$MAX_RETRIES_WARP" ]; then
+            echo "Error: warp-svc failed to start within $((MAX_RETRIES_WARP * RETRY_SLEEP_WARP)) seconds." >&2
             print_diag_info
             exit 1
         fi
@@ -149,59 +173,117 @@ start_warp() {
     echo "warp-svc is up."
 }
 
+configure_warp_settings() {
+    echo "Configuring mode: ${MODE}, protocol: ${PROTOCOL}"
+    warp_cli mode "${MODE}" || exit 1
+
+    if [ "${MODE}" = "proxy" ]; then
+        warp_cli proxy port "${WARP_PORT}" || exit 1
+    fi
+
+    local proto="MASQUE"
+    if [ "${PROTOCOL}" = "wireguard" ]; then
+        proto="WireGuard"
+    fi
+    warp_cli tunnel protocol set "${proto}" || exit 1
+}
+
+apply_warp_license_if_needed() {
+    if [ -z "${WARP_LICENSE}" ]; then
+        return 0
+    fi
+
+    if [ -f "${LICENSE_MARKER}" ] && grep -qxF "${WARP_LICENSE}" "${LICENSE_MARKER}"; then
+        echo "WARP+ license already applied."
+        return 0
+    fi
+
+    echo "Applying WARP+ license key..."
+    warp_cli registration license "${WARP_LICENSE}" || exit 1
+    printf '%s\n' "${WARP_LICENSE}" > "${LICENSE_MARKER}"
+}
+
+configure_split_tunnel() {
+    local should_exclude="${EXCLUDE_PRIVATE_RANGES}"
+    if [ "${should_exclude}" = "auto" ]; then
+        if [ "${MODE}" = "warp" ]; then
+            should_exclude="true"
+        else
+            should_exclude="false"
+        fi
+    fi
+
+    if [ "${should_exclude}" != "true" ]; then
+        return 0
+    fi
+
+    echo "Ensuring RFC1918 private ranges are in split tunnel exclude list..."
+    warp_cli tunnel ip add-range 10.0.0.0/8 >/dev/null 2>&1 || true
+    warp_cli tunnel ip add-range 172.16.0.0/12 >/dev/null 2>&1 || true
+    warp_cli tunnel ip add-range 192.168.0.0/16 >/dev/null 2>&1 || true
+}
+
 connect_warp() {
-    echo "Connecting..."
+    echo "Connecting WARP..."
     warp_cli connect || {
-        echo "Error: Failed to connect warp."
+        echo "Error: Failed to run warp-cli connect." >&2
+        print_diag_info
         exit 1
     }
 
-    echo "Waiting for connection..."
-    local CURL_OPTS=("-s" "--max-time" "$CURL_TIMEOUT" "--retry" "2")
+    echo "Waiting for WARP connection verification..."
+    local curl_opts=("-s" "--max-time" "$CURL_TIMEOUT" "--retry" "2")
 
     if [ "${MODE}" = "proxy" ]; then
-        CURL_OPTS+=("-x" "socks5h://127.0.0.1:${WARP_PORT}")
+        curl_opts+=("-x" "socks5h://127.0.0.1:${WARP_PORT}")
         echo "Testing via proxy: socks5h://127.0.0.1:${WARP_PORT}"
     else
         echo "Testing via global networking"
     fi
 
-    local COUNT=0
-    local RESPONSE=""
+    local count=0
+    local response=""
     while true; do
-        RESPONSE=$(curl "${CURL_OPTS[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+        if ! kill -0 "$WARP_PID" 2>/dev/null; then
+            echo "Error: warp-svc exited while connecting." >&2
+            print_diag_info
+            exit 1
+        fi
 
-        if echo "$RESPONSE" | grep -q "warp=on"; then
-            echo "Connection verified - WARP is active."
+        response=$(curl "${curl_opts[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+
+        if echo "$response" | grep -qE "warp=(on|plus)"; then
+            echo "Connection verified - WARP is active ($(echo "$response" | grep -oE 'warp=(on|plus)' | head -n1))."
             return 0
         fi
 
-        sleep $RETRY_SLEEP_CONNECT
-        COUNT=$((COUNT+1))
+        sleep "$RETRY_SLEEP_CONNECT"
+        count=$((count + 1))
 
-        if [ $((COUNT % 3)) -eq 0 ]; then
-            echo "Attempt $COUNT/$MAX_RETRIES_CONNECT: Still waiting for warp..."
+        if [ $((count % 3)) -eq 0 ]; then
+            echo "Attempt $count/$MAX_RETRIES_CONNECT: Still waiting for WARP connection..."
         fi
 
-        if [ ${COUNT} -ge ${MAX_RETRIES_CONNECT} ]; then
-            echo "Error: warp failed to connect within $((MAX_RETRIES_CONNECT * RETRY_SLEEP_CONNECT)) seconds."
+        if [ "$count" -ge "$MAX_RETRIES_CONNECT" ]; then
+            echo "Error: WARP failed to connect within $((MAX_RETRIES_CONNECT * RETRY_SLEEP_CONNECT)) seconds." >&2
             print_diag_info
             exit 1
         fi
     done
-    echo "Warp connected."
 }
 
-auth_zero_trust(){
+auth_zero_trust() {
     echo "Generating Zero Trust MDM configuration..."
-    mkdir -p "${CONF_DIR}" || exit 1
+    mkdir -p "${CONF_DIR}"
 
-    if [ -z "${WARP_ORG}" ] || [ -z "${WARP_CLIENT_ID}" ] || [ -z "${WARP_CLIENT_SECRET}" ]; then
-        echo "Error: Missing required Zero Trust environment variables."
-        exit 1
+    local prev_mode
+    prev_mode=$(cat "${AUTH_MODE_FILE}" 2>/dev/null || true)
+    if [ "${prev_mode}" = "consumer" ]; then
+        echo "Switching from consumer WARP to Zero Trust, cleaning previous registration..."
+        rm -rf /run/cloudflare-warp/* "${CONF_DIR}"/*
     fi
 
-    echo "Setting MDM with: ${WARP_ORG}, ${MODE}, ${PROTOCOL}"
+    echo "Setting MDM with: org=${WARP_ORG}, mode=${MODE}, protocol=${PROTOCOL}"
     cat > "${MDM_FILE}" <<EOF
 <dict>
     <key>organization</key>
@@ -224,73 +306,63 @@ auth_zero_trust(){
     <true />
 </dict>
 EOF
+    printf 'zerotrust\n' > "${AUTH_MODE_FILE}"
 
     start_warp
 }
 
-auth_warp(){
+auth_warp() {
     start_warp
 
-    echo "Registering new warp client..."
-    if [ -n "${WARP_LICENSE}" ]; then
-        echo "Using provided license key..."
-        warp_cli registration license "$WARP_LICENSE" || exit 1
-    else
-        echo "Creating new free registration..."
-        warp_cli registration delete || true
-        warp_cli registration new || {
-            echo "Error: Failed to create free registration."
-            exit 1
-        }
-    fi
-
-    echo "Configuring mode: ${MODE} and protocol: ${PROTOCOL}"
-    warp_cli mode "${MODE}" || exit 1
-    warp_cli proxy port "${WARP_PORT}" || exit 1
-
-    local proto="MASQUE"
-    if [ "${PROTOCOL}" = "masque" ]; then
-        proto="MASQUE"
-    elif [ "${PROTOCOL}" = "wireguard" ]; then
-        proto="WireGuard"
-    else
-        echo "Error: unknown protocol ${PROTOCOL}."
+    echo "Creating new consumer WARP registration..."
+    warp_cli registration delete >/dev/null 2>&1 || true
+    warp_cli registration new || {
+        echo "Error: Failed to create consumer WARP registration." >&2
+        print_diag_info
         exit 1
-    fi
-    warp_cli tunnel protocol set "${proto}" || exit 1
+    }
+
+    printf 'consumer\n' > "${AUTH_MODE_FILE}"
+    apply_warp_license_if_needed
+    configure_warp_settings
 }
 
 # --- Main execution ---
 check_required_commands
 validate_inputs
-run_dbus
 
-# Check for existing configuration
+IS_ZERO_TRUST="false"
 if [ -n "${WARP_ORG}" ] && [ -n "${WARP_CLIENT_ID}" ] && [ -n "${WARP_CLIENT_SECRET}" ]; then
+    IS_ZERO_TRUST="true"
     echo "Initializing Zero Trust configuration..."
     auth_zero_trust
-elif [ -d "$CONF_DIR" ] && [ -n "$(ls -A "${CONF_DIR}")" ]; then
-    echo "Using existing configuration..."
-    start_warp
 else
-    echo "Cleaning up old WARP state..."
-    rm -rf /run/cloudflare-warp/*
-    rm -rf "${CONF_DIR}"/*
+    prev_mode=$(cat "${AUTH_MODE_FILE}" 2>/dev/null || true)
+    if [ -f "${REG_FILE}" ] && [ ! -f "${MDM_FILE}" ] && [ "${prev_mode}" != "zerotrust" ]; then
+        echo "Using existing consumer WARP registration..."
+        printf 'consumer\n' > "${AUTH_MODE_FILE}"
+        start_warp
+        apply_warp_license_if_needed
+        configure_warp_settings
+    else
+        echo "Cleaning up stale WARP state..."
+        mkdir -p "${CONF_DIR}"
+        rm -rf /run/cloudflare-warp/* "${CONF_DIR}"/*
 
-    echo "Initializing standard WARP configuration..."
-    auth_warp
+        echo "Initializing standard WARP configuration..."
+        auth_warp
+    fi
 fi
 
-echo "Adding IP ranges to split tunnel configuration..."
-warp_cli tunnel ip add-range 10.0.0.0/8 || true
-warp_cli tunnel ip add-range 172.16.0.0/12 || true
-warp_cli tunnel ip add-range 192.168.0.0/16 || true
+if [ "${IS_ZERO_TRUST}" = "false" ]; then
+    configure_split_tunnel
+fi
 
 connect_warp
 
 if [ "${MODE}" = "proxy" ]; then
     echo "Starting proxy forwarder on 0.0.0.0:${PROXY_PORT} -> 127.0.0.1:${WARP_PORT}"
-    socat TCP-LISTEN:"${PROXY_PORT}",fork TCP:127.0.0.1:"${WARP_PORT}" > "${PROXY_LOG_FILE}" 2>&1 &
+    socat TCP-LISTEN:"${PROXY_PORT}",bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:"${WARP_PORT}" > "${PROXY_LOG_FILE}" 2>&1 &
     PROXY_PID=$!
     echo "Proxy forwarder started with PID $PROXY_PID"
 fi
@@ -298,7 +370,19 @@ fi
 echo "Setup complete. Container is now running."
 
 if [ -n "$PROXY_PID" ]; then
-    wait -n $WARP_PID $PROXY_PID
+    if ! wait -n "$WARP_PID" "$PROXY_PID"; then
+        echo "Error: Background service exited unexpectedly." >&2
+        print_diag_info
+        exit 1
+    fi
 else
-    wait $WARP_PID
+    if ! wait "$WARP_PID"; then
+        echo "Error: warp-svc exited unexpectedly." >&2
+        print_diag_info
+        exit 1
+    fi
 fi
+
+echo "Warning: A foreground daemon exited unexpectedly." >&2
+print_diag_info
+exit 1

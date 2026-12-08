@@ -5,6 +5,12 @@ services:
     restart: unless-stopped
     networks:
       - cf-warp
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
     environment:
       - WARP_MODE=${WARP_MODE:-warp}
       - WARP_PROTOCOL=${WARP_PROTOCOL:-masque}
@@ -19,10 +25,6 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-    cap_add:
-      - NET_ADMIN
-    devices:
-      - /dev/net/tun:/dev/net/tun
 
   cf-warp-proxy:
     image: ghcr.io/roydvs/docker-cloudflare-warp:latest
@@ -30,6 +32,8 @@ services:
     restart: unless-stopped
     networks:
       - cf-warp
+    cap_add:
+      - NET_ADMIN
     environment:
       - WARP_MODE=${WARP_MODE:-proxy}
       - WARP_PROXY_PORT=${WARP_PROXY_PORT:-40000}
@@ -40,6 +44,8 @@ services:
       - WARP_CLIENT_SECRET=${WARP_CLIENT_SECRET:-}
     volumes:
       - warp-config-proxy:/var/lib/cloudflare-warp
+    ports:
+      - "40000:${WARP_PROXY_PORT:-40000}"
     healthcheck:
       test:
         [
@@ -55,8 +61,6 @@ services:
       retries: 3
       start_period: 40s
       start_interval: 5s
-    ports:
-      - "40000:${WARP_PROXY_PORT:-40000}"
 
 volumes:
   warp-config-warp:
